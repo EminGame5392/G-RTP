@@ -1,0 +1,26 @@
+# gortex | https://g-world.fun
+worlds: []
+min-radius: 64
+max-radius: 256
+probes-per-tick: 8
+timeout-seconds: 10
+cooldown-seconds: 30
+queue-limit: 32
+safety:
+  min-y: 1
+  max-y: 254
+  allowed-floor: [GRASS_BLOCK, DIRT, COARSE_DIRT, STONE, SAND, RED_SAND, GRAVEL, SNOW_BLOCK]
+  hazards: [CACTUS, CAMPFIRE, SOUL_CAMPFIRE, FIRE, SOUL_FIRE, MAGMA_BLOCK, SWEET_BERRY_BUSH, WITHER_ROSE, BUBBLE_COLUMN]
+  excluded-biomes: []
+messages:
+  player-only: 'Команда доступна игроку.'
+  no-request: 'Активного запроса нет.'
+  cancelled: 'Поиск отменён.'
+  already-searching: 'Поиск уже идёт.'
+  world-disabled: 'В этом мире случайная телепортация отключена.'
+  cooldown: 'Повторная телепортация пока недоступна.'
+  busy: 'Очередь заполнена. Попробуйте позже.'
+  searching: 'Ищем безопасную точку. Оставайтесь на месте.'
+  no-location: 'Время поиска истекло.'
+  success: 'Вы перемещены.'
+  denied: 'Телепортация отклонена сервером.'

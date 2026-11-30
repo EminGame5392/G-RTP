@@ -1,0 +1,16 @@
+# gortex | https://g-world.fun
+name: G-RTP
+version: '${version}'
+main: xyz.gortex.gmcplugins.rtp.paper.RtpPlugin
+api-version: '1.16'
+author: gortex
+depend: [G-Core]
+softdepend: [G-Combat]
+commands:
+  grtp:
+    description: Случайная телепортация
+    usage: /grtp [cancel]
+    permission: grtp.use
+permissions:
+  grtp.use:
+    default: false
