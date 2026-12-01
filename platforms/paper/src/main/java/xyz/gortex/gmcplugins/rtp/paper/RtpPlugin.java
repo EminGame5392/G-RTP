@@ -6,6 +6,7 @@ package xyz.gortex.gmcplugins.rtp.paper;
 
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -19,33 +20,43 @@ import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.Biome;
+import org.bukkit.block.data.Waterlogged;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
+import org.bukkit.event.Cancellable;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerMoveEvent;
+import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.event.player.PlayerTeleportEvent.TeleportCause;
+import org.bukkit.event.world.WorldUnloadEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
 import xyz.gortex.gmcplugins.core.GCoreApi;
 import xyz.gortex.gmcplugins.rtp.common.SearchRing;
 
 public final class RtpPlugin extends JavaPlugin implements Listener {
+    private static final String USE_PERMISSION = "grtp.use";
+    private static final int NETHER_LEVELS_PER_PROBE = 8;
     private final Map<UUID, Search> searches = new LinkedHashMap<>();
     private final Map<UUID, Long> cooldowns = new HashMap<>();
     private BukkitTask worker;
     private SearchRing ring;
     private int probes;
     private int timeoutSeconds;
+    private int countdownSeconds;
     private int cooldownSeconds;
     private int queueLimit;
     private Set<Material> allowedFloor;
     private Set<Material> hazards;
     private Set<Biome> excludedBiomes;
+    private Set<String> worlds;
+    private Set<World.Environment> environments;
     private int minY;
     private int maxY;
 
@@ -61,6 +72,7 @@ public final class RtpPlugin extends JavaPlugin implements Listener {
             ring = new SearchRing(number("min-radius", 0, 100_000), number("max-radius", 1, 100_000));
             probes = number("probes-per-tick", 1, 16);
             timeoutSeconds = number("timeout-seconds", 1, 30);
+            countdownSeconds = number("countdown-seconds", 0, 30);
             cooldownSeconds = number("cooldown-seconds", 0, 3600);
             queueLimit = number("queue-limit", 1, 128);
             minY = number("safety.min-y", 1, 254);
@@ -68,6 +80,12 @@ public final class RtpPlugin extends JavaPlugin implements Listener {
             allowedFloor = choices("safety.allowed-floor", Material.class);
             hazards = choices("safety.hazards", Material.class);
             excludedBiomes = choices("safety.excluded-biomes", Biome.class);
+            environments = choices("world-environments", World.Environment.class);
+            worlds = new HashSet<>(getConfig().getStringList("worlds"));
+            if (!getConfig().isList("worlds") || environments.isEmpty()
+                    || environments.contains(World.Environment.CUSTOM)) {
+                throw new IllegalArgumentException("Для RTP укажите список миров и поддерживаемых измерений.");
+            }
             if (allowedFloor.isEmpty() || allowedFloor.stream().anyMatch(material -> !material.isBlock()
                     || !material.isSolid() || hazards.contains(material))) {
                 throw new IllegalArgumentException("safety.allowed-floor: нужны твёрдые блоки вне списка опасностей.");
@@ -124,17 +142,19 @@ public final class RtpPlugin extends JavaPlugin implements Listener {
         }
         if (searches.containsKey(id)) {
             player.sendMessage(message("already-searching"));
-        } else if (!getConfig().getStringList("worlds").contains(player.getWorld().getName())
-                || player.getWorld().getEnvironment() != World.Environment.NORMAL) {
+        } else if (player.isDead() || !worlds.contains(player.getWorld().getName())
+                || !environments.contains(player.getWorld().getEnvironment())) {
             player.sendMessage(message("world-disabled"));
         } else if (cooldowns.containsKey(id) && cooldowns.get(id) - System.nanoTime() > 0) {
             player.sendMessage(message("cooldown"));
         } else if (searches.size() >= queueLimit) {
             player.sendMessage(message("busy"));
         } else {
-            searches.put(id, new Search(id, player.getLocation(),
-                    System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)));
-            player.sendMessage(message("searching"));
+            long start = System.nanoTime() + TimeUnit.SECONDS.toNanos(countdownSeconds);
+            searches.put(id, new Search(id, player.getLocation(), start,
+                    start + TimeUnit.SECONDS.toNanos(timeoutSeconds)));
+            player.sendMessage(countdownSeconds == 0 ? message("searching")
+                    : message("countdown").replace("{seconds}", Integer.toString(countdownSeconds)));
         }
         return true;
     }
@@ -151,7 +171,8 @@ public final class RtpPlugin extends JavaPlugin implements Listener {
             UUID id = entry.getKey();
             Search search = entry.getValue();
             Player player = getServer().getPlayer(id);
-            if (player == null || !sameBlock(search.origin, player.getLocation())) {
+            if (player == null || player.isDead() || !player.hasPermission(USE_PERMISSION)
+                    || !sameBlock(search.origin, player.getLocation())) {
                 queued.remove();
                 if (player != null) {
                     player.sendMessage(message("cancelled"));
@@ -159,7 +180,7 @@ public final class RtpPlugin extends JavaPlugin implements Listener {
             } else if (search.deadline - now <= 0) {
                 queued.remove();
                 player.sendMessage(message("no-location"));
-            } else if (remainingProbes > 0) {
+            } else if (remainingProbes > 0 && now - search.start >= 0) {
                 remainingProbes--;
                 Location destination = candidate(search.origin.getWorld());
                 queued.remove();
@@ -177,11 +198,15 @@ public final class RtpPlugin extends JavaPlugin implements Listener {
             if (player == null) {
                 continue;
             }
-            if (player.isDead() || !sameBlock(search.origin, player.getLocation()) || !safe(entry.getValue())) {
+            if (player.isDead() || !player.hasPermission(USE_PERMISSION)
+                    || !sameBlock(search.origin, player.getLocation()) || !safe(entry.getValue())) {
                 player.sendMessage(message("cancelled"));
                 continue;
             }
-            if (player.teleport(entry.getValue(), TeleportCause.COMMAND)) {
+            Location destination = entry.getValue();
+            if (player.teleport(destination.clone(), TeleportCause.COMMAND)
+                    && sameBlock(destination, player.getLocation())
+                    && safe(player.getLocation())) {
                 if (cooldownSeconds > 0) {
                     cooldowns.put(search.playerId, System.nanoTime() + TimeUnit.SECONDS.toNanos(cooldownSeconds));
                 }
@@ -203,6 +228,22 @@ public final class RtpPlugin extends JavaPlugin implements Listener {
         int x = spawn.getBlockX() + dx;
         int z = spawn.getBlockZ() + dz;
         if (!world.isChunkLoaded(x >> 4, z >> 4)) {
+            return null;
+        }
+        if (world.getEnvironment() == World.Environment.NETHER) {
+            int roof = Math.min(maxY, Math.min(world.getMaxHeight() - 2, 125));
+            if (roof < minY) {
+                return null;
+            }
+            int height = roof - minY + 1;
+            int first = random.nextInt(height);
+            Location target = new Location(world, x + 0.5, minY, z + 0.5);
+            for (int step = 0; step < Math.min(height, NETHER_LEVELS_PER_PROBE); step++) {
+                target.setY(minY + (first + step) % height);
+                if (safe(target)) {
+                    return target;
+                }
+            }
             return null;
         }
         int y = world.getHighestBlockYAt(x, z);
@@ -234,13 +275,18 @@ public final class RtpPlugin extends JavaPlugin implements Listener {
                 }
                 for (int nearY = y - 1; nearY <= y + 1; nearY++) {
                     Block block = world.getBlockAt(nearX, nearY, nearZ);
-                    if (block.isLiquid() || hazards.contains(block.getType())) {
+                    if (block.isLiquid() || hazards.contains(block.getType()) || waterlogged(block)) {
                         return false;
                     }
                 }
             }
         }
         return true;
+    }
+
+    private static boolean waterlogged(Block block) {
+        org.bukkit.block.data.BlockData data = block.getBlockData();
+        return data instanceof Waterlogged && ((Waterlogged) data).isWaterlogged();
     }
 
     private static boolean sameBlock(Location from, Location to) {
@@ -256,10 +302,25 @@ public final class RtpPlugin extends JavaPlugin implements Listener {
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onDamage(EntityDamageEvent event) {
         if (event.getFinalDamage() > 0 && event.getEntity() instanceof Player) {
-            Player player = (Player) event.getEntity();
-            if (searches.remove(player.getUniqueId()) != null) {
-                player.sendMessage(message("cancelled"));
-            }
+            cancel((Player) event.getEntity());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onMove(PlayerMoveEvent event) {
+        if (event.getTo() != null && !sameBlock(event.getFrom(), event.getTo())) {
+            cancel(event.getPlayer());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onTeleport(PlayerTeleportEvent event) {
+        onMove(event);
+    }
+
+    private void cancel(Player player) {
+        if (searches.remove(player.getUniqueId()) != null) {
+            player.sendMessage(message("cancelled"));
         }
     }
 
@@ -268,9 +329,25 @@ public final class RtpPlugin extends JavaPlugin implements Listener {
         searches.remove(event.getPlayer().getUniqueId());
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onDeath(PlayerDeathEvent event) {
-        searches.remove(event.getEntity().getUniqueId());
+        if (!(event instanceof Cancellable) || !((Cancellable) event).isCancelled()) {
+            searches.remove(event.getEntity().getUniqueId());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onWorldUnload(WorldUnloadEvent event) {
+        searches.values().removeIf(search -> {
+            if (!event.getWorld().equals(search.origin.getWorld())) {
+                return false;
+            }
+            Player player = getServer().getPlayer(search.playerId);
+            if (player != null) {
+                player.sendMessage(message("cancelled"));
+            }
+            return true;
+        });
     }
 
     @Override
@@ -285,11 +362,13 @@ public final class RtpPlugin extends JavaPlugin implements Listener {
     private static final class Search {
         private final UUID playerId;
         private final Location origin;
+        private final long start;
         private final long deadline;
 
-        private Search(UUID playerId, Location origin, long deadline) {
+        private Search(UUID playerId, Location origin, long start, long deadline) {
             this.playerId = playerId;
             this.origin = origin;
+            this.start = start;
             this.deadline = deadline;
         }
     }

@@ -1,5 +1,7 @@
 # gortex | https://g-world.fun
 worlds: []
+world-environments: [NORMAL]
+countdown-seconds: 0
 min-radius: 64
 max-radius: 256
 probes-per-tick: 8
@@ -21,6 +23,7 @@ messages:
   cooldown: 'Повторная телепортация пока недоступна.'
   busy: 'Очередь заполнена. Попробуйте позже.'
   searching: 'Ищем безопасную точку. Оставайтесь на месте.'
+  countdown: 'Поиск начнётся через {seconds} сек. Оставайтесь на месте.'
   no-location: 'Время поиска истекло.'
   success: 'Вы перемещены.'
   denied: 'Телепортация отклонена сервером.'
