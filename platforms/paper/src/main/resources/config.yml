@@ -5,6 +5,7 @@ countdown-seconds: 0
 min-radius: 64
 max-radius: 256
 probes-per-tick: 8
+load-existing-chunks: false
 timeout-seconds: 10
 cooldown-seconds: 30
 queue-limit: 32

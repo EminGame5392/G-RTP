@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import org.bukkit.Location;
@@ -39,6 +40,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
 import xyz.gortex.gmcplugins.core.GCoreApi;
 import xyz.gortex.gmcplugins.rtp.common.SearchRing;
+import xyz.gortex.gmcplugins.rtp.internal.ChunkPreparation;
 
 public final class RtpPlugin extends JavaPlugin implements Listener {
     private static final String USE_PERMISSION = "grtp.use";
@@ -46,6 +48,7 @@ public final class RtpPlugin extends JavaPlugin implements Listener {
     private final Map<UUID, Search> searches = new LinkedHashMap<>();
     private final Map<UUID, Long> cooldowns = new HashMap<>();
     private BukkitTask worker;
+    private ChunkPreparation chunks;
     private SearchRing ring;
     private int probes;
     private int timeoutSeconds;
@@ -71,6 +74,10 @@ public final class RtpPlugin extends JavaPlugin implements Listener {
         try {
             ring = new SearchRing(number("min-radius", 0, 100_000), number("max-radius", 1, 100_000));
             probes = number("probes-per-tick", 1, 16);
+            if (!getConfig().isBoolean("load-existing-chunks")) {
+                throw new IllegalArgumentException("load-existing-chunks: ожидается true или false.");
+            }
+            chunks = new ChunkPreparation(getConfig().getBoolean("load-existing-chunks") ? probes : 0);
             timeoutSeconds = number("timeout-seconds", 1, 30);
             countdownSeconds = number("countdown-seconds", 0, 30);
             cooldownSeconds = number("cooldown-seconds", 0, 3600);
@@ -161,6 +168,7 @@ public final class RtpPlugin extends JavaPlugin implements Listener {
 
     private void tick() {
         long now = System.nanoTime();
+        chunks.prune();
         cooldowns.values().removeIf(deadline -> deadline - now <= 0);
         int remainingProbes = probes;
         Iterator<Map.Entry<UUID, Search>> queued = searches.entrySet().iterator();
@@ -180,9 +188,10 @@ public final class RtpPlugin extends JavaPlugin implements Listener {
             } else if (search.deadline - now <= 0) {
                 queued.remove();
                 player.sendMessage(message("no-location"));
-            } else if (remainingProbes > 0 && now - search.start >= 0) {
+            } else if (remainingProbes > 0 && now - search.start >= 0
+                    && (search.column == null || !search.column.waiting())) {
                 remainingProbes--;
-                Location destination = candidate(search.origin.getWorld());
+                Location destination = candidate(search);
                 queued.remove();
                 if (destination == null) {
                     retry.put(id, search);
@@ -217,19 +226,34 @@ public final class RtpPlugin extends JavaPlugin implements Listener {
         }
     }
 
-    private Location candidate(World world) {
+    private Location candidate(Search search) {
         ThreadLocalRandom random = ThreadLocalRandom.current();
-        int dx = ring.coordinate(random);
-        int dz = ring.coordinate(random);
-        if (!ring.contains(dx, dz)) {
+        World world = search.origin.getWorld();
+        if (search.column == null) {
+            int dx = ring.coordinate(random);
+            int dz = ring.coordinate(random);
+            if (!ring.contains(dx, dz)) {
+                return null;
+            }
+            Location spawn = world.getSpawnLocation();
+            int x = spawn.getBlockX() + dx;
+            int z = spawn.getBlockZ() + dz;
+            if (!world.getWorldBorder().isInside(new Location(world, x + 0.5, minY, z + 0.5))) {
+                return null;
+            }
+            search.column = new ChunkPreparation.Column(x, z);
+        }
+        ChunkPreparation.Column column = search.column;
+        ChunkPreparation.Result prepared = chunks.advance(search.worldChunks, column);
+        if (prepared == ChunkPreparation.Result.WAITING) {
             return null;
         }
-        Location spawn = world.getSpawnLocation();
-        int x = spawn.getBlockX() + dx;
-        int z = spawn.getBlockZ() + dz;
-        if (!world.isChunkLoaded(x >> 4, z >> 4)) {
+        search.column = null;
+        if (prepared != ChunkPreparation.Result.READY) {
             return null;
         }
+        int x = column.x;
+        int z = column.z;
         if (world.getEnvironment() == World.Environment.NETHER) {
             int roof = Math.min(maxY, Math.min(world.getMaxHeight() - 2, 125));
             if (roof < minY) {
@@ -357,6 +381,7 @@ public final class RtpPlugin extends JavaPlugin implements Listener {
         }
         searches.clear();
         cooldowns.clear();
+        chunks = null;
     }
 
     private static final class Search {
@@ -364,12 +389,26 @@ public final class RtpPlugin extends JavaPlugin implements Listener {
         private final Location origin;
         private final long start;
         private final long deadline;
+        private final ChunkPreparation.Chunks worldChunks;
+        private ChunkPreparation.Column column;
 
         private Search(UUID playerId, Location origin, long start, long deadline) {
             this.playerId = playerId;
             this.origin = origin;
             this.start = start;
             this.deadline = deadline;
+            World world = origin.getWorld();
+            worldChunks = new ChunkPreparation.Chunks() {
+                @Override
+                public boolean loaded(int x, int z) {
+                    return world.isChunkLoaded(x, z);
+                }
+
+                @Override
+                public CompletableFuture<?> loadExisting(int x, int z) {
+                    return world.getChunkAtAsync(x, z, false);
+                }
+            };
         }
     }
 }
